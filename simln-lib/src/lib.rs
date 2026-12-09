@@ -1608,12 +1608,15 @@ mod tests {
     use crate::clock::{Clock, SimulationClock};
     use crate::test_utils::{MockLightningNode, TestNodesResult};
     use crate::{
-        get_payment_delay, test_utils, test_utils::LightningTestNodeBuilder, LightningError,
-        LightningNode, MutRng, PaymentGenerationError, PaymentGenerator,
+        get_payment_delay, produce_simulation_results, send_payment, test_utils,
+        test_utils::LightningTestNodeBuilder, track_payment_result, LightningError, LightningNode,
+        MutRng, Payment, PaymentGenerationError, PaymentGenerator, PaymentOutcome, PaymentResult,
+        SimulationError, SimulationEvent, SimulationOutput,
     };
     use crate::{NodeInfo, Simulation, SimulationCfg};
     use bitcoin::secp256k1::PublicKey;
     use bitcoin::Network;
+    use lightning::types::payment::PaymentHash;
     use mockall::mock;
     use std::collections::HashMap;
     use std::fmt;
@@ -1621,6 +1624,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::Mutex as StdMutex;
     use std::time::{Duration, SystemTime};
+    use tokio::sync::mpsc::channel;
     use tokio_util::task::TaskTracker;
 
     #[test]
@@ -2203,5 +2207,298 @@ mod tests {
             payments_list.lock().unwrap().as_ref() != expected_payment_list,
             "The expected order of payments shoud be different because a different is used"
         );
+    }
+
+    fn mock_node_with_info(info: &NodeInfo) -> MockLightningNode {
+        let mut node = MockLightningNode::new();
+        node.expect_get_info().return_const(info.clone());
+        node
+    }
+
+    fn test_payment(
+        source: &NodeInfo,
+        destination: &NodeInfo,
+        hash: Option<PaymentHash>,
+    ) -> Payment {
+        Payment {
+            source: source.pubkey,
+            hash,
+            amount_msat: 1_000,
+            destination: destination.pubkey,
+            dispatch_time: SystemTime::UNIX_EPOCH,
+        }
+    }
+
+    /// A successful dispatch reports `SendPaymentSuccess` carrying the payment hash so that the payment can be
+    /// tracked.
+    #[tokio::test]
+    async fn test_send_payment_success_reports_hash() {
+        let nodes = test_utils::create_nodes(2, 100_000);
+        let (source, dest) = (nodes[0].0.clone(), nodes[1].0.clone());
+        let hash = PaymentHash([7; 32]);
+
+        let mut node = mock_node_with_info(&source);
+        node.expect_send_payment()
+            .withf({
+                let dest = dest.pubkey;
+                move |pubkey, amount| *pubkey == dest && *amount == 1_000
+            })
+            .return_once(move |_, _| Ok(hash));
+
+        let (sender, mut receiver) = channel(1);
+        let dispatch_time = SystemTime::UNIX_EPOCH + Duration::from_secs(5);
+        send_payment(
+            Arc::new(node),
+            sender,
+            SimulationEvent::SendPayment(dest.clone(), 1_000),
+            dispatch_time,
+        )
+        .await
+        .unwrap();
+
+        match receiver.recv().await.unwrap() {
+            SimulationOutput::SendPaymentSuccess(payment) => {
+                assert_eq!(payment.source, source.pubkey);
+                assert_eq!(payment.destination, dest.pubkey);
+                assert_eq!(payment.amount_msat, 1_000);
+                assert_eq!(payment.hash, Some(hash));
+                assert_eq!(payment.dispatch_time, dispatch_time);
+            },
+            other => panic!("expected SendPaymentSuccess, got {other:?}"),
+        }
+    }
+
+    /// A non-permanent send error is reported as a final `SendPaymentFailure` without a hash, and does not stop the
+    /// simulation.
+    #[tokio::test]
+    async fn test_send_payment_retryable_error_reports_not_dispatched() {
+        let nodes = test_utils::create_nodes(2, 100_000);
+        let (source, dest) = (nodes[0].0.clone(), nodes[1].0.clone());
+
+        let mut node = mock_node_with_info(&source);
+        node.expect_send_payment()
+            .return_once(|_, _| Err(LightningError::SendPaymentError("no route".to_string())));
+
+        let (sender, mut receiver) = channel(1);
+        send_payment(
+            Arc::new(node),
+            sender,
+            SimulationEvent::SendPayment(dest, 1_000),
+            SystemTime::UNIX_EPOCH,
+        )
+        .await
+        .unwrap();
+
+        match receiver.recv().await.unwrap() {
+            SimulationOutput::SendPaymentFailure(payment, result) => {
+                assert_eq!(payment.hash, None);
+                assert_eq!(result.payment_outcome, PaymentOutcome::NotDispatched);
+                assert_eq!(result.htlc_count, 0);
+            },
+            other => panic!("expected SendPaymentFailure, got {other:?}"),
+        }
+    }
+
+    /// A permanent error ends the simulation and nothing is reported for the payment.
+    #[tokio::test]
+    async fn test_send_payment_permanent_error_is_returned() {
+        let nodes = test_utils::create_nodes(2, 100_000);
+        let (source, dest) = (nodes[0].0.clone(), nodes[1].0.clone());
+
+        let mut node = mock_node_with_info(&source);
+        node.expect_send_payment()
+            .return_once(|_, _| Err(LightningError::PermanentError("node offline".to_string())));
+
+        let (sender, mut receiver) = channel(1);
+        let result = send_payment(
+            Arc::new(node),
+            sender,
+            SimulationEvent::SendPayment(dest, 1_000),
+            SystemTime::UNIX_EPOCH,
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(SimulationError::LightningError(
+                LightningError::PermanentError(_)
+            ))
+        ));
+        // The sender was dropped without sending anything.
+        assert!(receiver.recv().await.is_none());
+    }
+
+    /// If the output channel is closed, dispatching fails with a channel error rather than dropping the result.
+    #[tokio::test]
+    async fn test_send_payment_closed_channel_errors() {
+        let nodes = test_utils::create_nodes(2, 100_000);
+        let (source, dest) = (nodes[0].0.clone(), nodes[1].0.clone());
+
+        let mut node = mock_node_with_info(&source);
+        node.expect_send_payment()
+            .return_once(|_, _| Ok(PaymentHash([1; 32])));
+
+        let (sender, receiver) = channel(1);
+        drop(receiver);
+        let result = send_payment(
+            Arc::new(node),
+            sender,
+            SimulationEvent::SendPayment(dest, 1_000),
+            SystemTime::UNIX_EPOCH,
+        )
+        .await;
+
+        assert!(matches!(result, Err(SimulationError::MpscChannelError(_))));
+    }
+
+    /// A payment that was never dispatched has no hash to track, so it is reported as not dispatched without
+    /// calling the node.
+    #[tokio::test]
+    async fn test_track_payment_result_without_hash_is_not_dispatched() {
+        let nodes = test_utils::create_nodes(2, 100_000);
+        let (source, dest) = (nodes[0].0.clone(), nodes[1].0.clone());
+        let node = mock_node_with_info(&source);
+
+        let (results, mut results_receiver) = channel(1);
+        let (_trigger, listener) = triggered::trigger();
+        track_payment_result(
+            Arc::new(node),
+            results,
+            test_payment(&source, &dest, None),
+            listener,
+        )
+        .await
+        .unwrap();
+
+        let (_, result) = results_receiver.recv().await.unwrap();
+        assert_eq!(result.payment_outcome, PaymentOutcome::NotDispatched);
+    }
+
+    /// If the node cannot report an outcome the payment is recorded as `TrackPaymentFailed`.
+    #[tokio::test]
+    async fn test_track_payment_result_tracking_error_is_reported() {
+        let nodes = test_utils::create_nodes(2, 100_000);
+        let (source, dest) = (nodes[0].0.clone(), nodes[1].0.clone());
+
+        let mut node = mock_node_with_info(&source);
+        node.expect_track_payment()
+            .return_once(|_, _| Err(LightningError::TrackPaymentError("lost".to_string())));
+
+        let (results, mut results_receiver) = channel(1);
+        let (_trigger, listener) = triggered::trigger();
+        track_payment_result(
+            Arc::new(node),
+            results,
+            test_payment(&source, &dest, Some(PaymentHash([3; 32]))),
+            listener,
+        )
+        .await
+        .unwrap();
+
+        let (_, result) = results_receiver.recv().await.unwrap();
+        assert_eq!(result.payment_outcome, PaymentOutcome::TrackPaymentFailed);
+    }
+
+    /// A failed dispatch is passed straight through as a final result, and the producer exits cleanly once the
+    /// output channel is closed.
+    #[tokio::test]
+    async fn test_produce_results_forwards_dispatch_failures() {
+        let nodes = test_utils::create_nodes(2, 100_000);
+        let (source, dest) = (nodes[0].0.clone(), nodes[1].0.clone());
+
+        let (output_sender, output_receiver) = channel(1);
+        let (results, mut results_receiver) = channel(1);
+        let (_trigger, listener) = triggered::trigger();
+        let tasks = TaskTracker::new();
+
+        let payment = test_payment(&source, &dest, None);
+        output_sender
+            .send(SimulationOutput::SendPaymentFailure(
+                payment,
+                PaymentResult::not_dispatched(),
+            ))
+            .await
+            .unwrap();
+        drop(output_sender);
+
+        produce_simulation_results(HashMap::new(), output_receiver, results, listener, &tasks)
+            .await
+            .unwrap();
+
+        let (forwarded, result) = results_receiver.recv().await.unwrap();
+        assert_eq!(forwarded.source, source.pubkey);
+        assert_eq!(result.payment_outcome, PaymentOutcome::NotDispatched);
+    }
+
+    /// A dispatched payment is tracked on its source node and the node's outcome is reported.
+    #[tokio::test]
+    async fn test_produce_results_tracks_dispatched_payments() {
+        let nodes = test_utils::create_nodes(2, 100_000);
+        let (source, dest) = (nodes[0].0.clone(), nodes[1].0.clone());
+        let hash = PaymentHash([9; 32]);
+
+        let mut node = mock_node_with_info(&source);
+        node.expect_track_payment()
+            .withf(move |tracked, _| *tracked == hash)
+            .return_once(|_, _| {
+                Ok(PaymentResult {
+                    htlc_count: 1,
+                    payment_outcome: PaymentOutcome::Success,
+                })
+            });
+        let clients: HashMap<PublicKey, Arc<dyn LightningNode>> =
+            HashMap::from([(source.pubkey, Arc::new(node) as Arc<dyn LightningNode>)]);
+
+        let (output_sender, output_receiver) = channel(1);
+        let (results, mut results_receiver) = channel(1);
+        let (_trigger, listener) = triggered::trigger();
+        let tasks = TaskTracker::new();
+
+        output_sender
+            .send(SimulationOutput::SendPaymentSuccess(test_payment(
+                &source,
+                &dest,
+                Some(hash),
+            )))
+            .await
+            .unwrap();
+        drop(output_sender);
+
+        produce_simulation_results(clients, output_receiver, results, listener, &tasks)
+            .await
+            .unwrap();
+        tasks.close();
+        tasks.wait().await;
+
+        let (payment, result) = results_receiver.recv().await.unwrap();
+        assert_eq!(payment.hash, Some(hash));
+        assert_eq!(result.payment_outcome, PaymentOutcome::Success);
+        assert_eq!(result.htlc_count, 1);
+    }
+
+    /// A dispatched payment whose source node is not one of our clients is an error.
+    #[tokio::test]
+    async fn test_produce_results_missing_source_node_errors() {
+        let nodes = test_utils::create_nodes(2, 100_000);
+        let (source, dest) = (nodes[0].0.clone(), nodes[1].0.clone());
+
+        let (output_sender, output_receiver) = channel(1);
+        let (results, _results_receiver) = channel(1);
+        let (_trigger, listener) = triggered::trigger();
+        let tasks = TaskTracker::new();
+
+        output_sender
+            .send(SimulationOutput::SendPaymentSuccess(test_payment(
+                &source,
+                &dest,
+                Some(PaymentHash([5; 32])),
+            )))
+            .await
+            .unwrap();
+
+        let result =
+            produce_simulation_results(HashMap::new(), output_receiver, results, listener, &tasks)
+                .await;
+        assert!(matches!(result, Err(SimulationError::MissingNodeError(_))));
     }
 }
