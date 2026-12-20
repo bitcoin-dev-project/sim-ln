@@ -5,3 +5,4 @@ activity-generator/releases/*
 .DS_Store
 /results
 /.idea
+!docs/examples/*.json

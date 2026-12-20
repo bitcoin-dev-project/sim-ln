@@ -1,0 +1,28 @@
+{
+  "nodes": [
+    {
+      "id": "Alice",
+      "address": "127.0.0.1:10011",
+      "macaroon": "/path/admin.macaroon",
+      "cert": "/path/tls.cert"
+    },
+    { 
+      "id": "0230a16a05c5ca120136b3a770a2adfdad88a68d526e63448a9eef88bddd6a30d8",
+      "address": "localhost:10013",
+      "ca_cert": "/path/ca.pem",
+      "client_cert": "/path/client.pem",
+      "client_key": "/path/client-key.pem"
+    },
+    { 
+      "id": "carol",
+      "base_url": "127.0.0.1:8286",
+      "api_username": "",
+      "api_password": "eclairpw"
+    },
+    {
+      "address": "localhost:3536",
+      "api_key": "ldk_server_hex_encoded_api_key",
+      "cert": "/path/tls.crt"
+    }
+  ]
+}
